@@ -23736,7 +23736,12 @@ const ANTIGRAVITY_CURSOR_VERSION = 2;
 // to the legacy migration, which treats the cursor as having no per-file ledger.
 // Revision 4: generations a fork or /btw side question inherited from its
 // parent are no longer billed to the child (they belong to the origin cascade).
-const ANTIGRAVITY_EXTRACTOR_REVISION = 4;
+// Revision 5: generations whose origin cascade was deleted before it was ever
+// synced are billed once, on the origin's behalf; and the inherited history
+// that revision 3 billed to forks deleted since then is retired.
+const ANTIGRAVITY_EXTRACTOR_REVISION = 5;
+// The one revision whose supplemental pass billed a fork's inherited history.
+const ANTIGRAVITY_INHERITANCE_BILLED_REVISION = 3;
 const ANTIGRAVITY_MAX_CONTRIBUTIONS = 4096;
 
 function antigravityPlannerSteps(buffer) {
@@ -23952,6 +23957,53 @@ function resetAntigravityBucketsForRebuild({
   }
 }
 
+function antigravitySessionIdOf(filePath) {
+  const dbPath = resolveAntigravityDbPath(filePath);
+  return dbPath ? path.basename(dbPath, ".db").toLowerCase() : null;
+}
+
+// Revision 3 billed a fork for every generation in its database, the inherited
+// ones included, through the supplemental pass. A fork that still exists is
+// simply reparsed, but one deleted since then left a ledger nothing can
+// recompute. That ledger keeps no per-call identity; it does record how many
+// calls the supplemental pass added. A fork's own calls all follow the history
+// it copied, so the most recent calls that the supplemental pass did not add
+// are kept and the rest retired. Returns null when nothing has to change.
+function retireAntigravityInheritedLedger(prev) {
+  const supplemented = Array.isArray(prev?.supplementedSteps) ? prev.supplementedSteps.length : 0;
+  if (!supplemented || !prev.contributions || typeof prev.contributions !== "object") return null;
+  const entries = Object.entries(prev.contributions).filter(([, c]) => c && c.totals);
+  const calls = entries.reduce((sum, [, c]) => sum + (Number(c.totals.conversation_count) || 0), 0);
+  let remaining = Math.max(0, calls - supplemented);
+  if (calls <= 0 || remaining >= calls) return null;
+  entries.sort(([, left], [, right]) =>
+    (Date.parse(right.bucketStart || "") || 0) - (Date.parse(left.bucketStart || "") || 0));
+  const kept = {};
+  for (const [key, c] of entries) {
+    const count = Number(c.totals.conversation_count) || 0;
+    if (remaining <= 0 || count <= 0) continue;
+    const take = Math.min(count, remaining);
+    remaining -= take;
+    if (take === count) {
+      kept[key] = c;
+      continue;
+    }
+    // The boundary bucket mixes inherited and own calls: keep its own share.
+    const totals = initTotals();
+    for (const field of [
+      "input_tokens", "cached_input_tokens", "cache_creation_input_tokens",
+      "output_tokens", "reasoning_output_tokens",
+    ]) {
+      totals[field] = Math.round(((Number(c.totals[field]) || 0) * take) / count);
+      totals.total_tokens += totals[field];
+    }
+    totals.billable_total_tokens = totals.total_tokens;
+    totals.conversation_count = take;
+    kept[key] = { ...c, totals };
+  }
+  return kept;
+}
+
 async function parseAntigravityIncremental(options) {
   return parseAntigravityIncrementalPass(options);
 }
@@ -24149,6 +24201,103 @@ async function parseAntigravityIncrementalPass(options, rebuildSource = false) {
       projectTouchedBuckets,
     });
   }
+
+  const applyLedgerEntry = (c, apply) => {
+    if (!c || !c.totals) return;
+    apply(getHourlyBucket(hourlyState, c.source, c.model, c.bucketStart).totals, c.totals);
+    touchedBuckets.add(bucketKey(c.source, c.model, c.bucketStart));
+    if (projectEnabled && c.projectKey && projectState && projectTouchedBuckets) {
+      apply(
+        getProjectBucket(projectState, c.projectKey, c.source, c.bucketStart, c.projectRef || null).totals,
+        c.totals,
+      );
+      projectTouchedBuckets.add(projectBucketKey(c.projectKey, c.source, c.bucketStart));
+    }
+  };
+  // A deleted session cannot be reparsed, so its ledger is corrected in place.
+  // Only a complete inventory proves that a session absent from it is gone.
+  if (inventoryComplete) {
+    for (const [filePath, prev] of Object.entries(fileCursors)) {
+      const dbPath = resolveAntigravityDbPath(filePath);
+      if (
+        !dbPath || !prev || prev.adopted || liveFilePaths.has(filePath) ||
+        prev.cursorVersion !== ANTIGRAVITY_CURSOR_VERSION ||
+        prev.extractorRevision !== ANTIGRAVITY_INHERITANCE_BILLED_REVISION ||
+        prev.contributionsComplete === false ||
+        fssync.existsSync(filePath) || fssync.existsSync(dbPath)
+      ) continue;
+      const kept = retireAntigravityInheritedLedger(prev);
+      if (!kept) continue;
+      for (const c of Object.values(prev.contributions)) applyLedgerEntry(c, subtractTotals);
+      for (const c of Object.values(kept)) applyLedgerEntry(c, addTotals);
+      const { supplementedSteps: _retired, ...rest } = prev;
+      fileCursors[filePath] = {
+        ...rest,
+        contributions: kept,
+        extractorRevision: ANTIGRAVITY_EXTRACTOR_REVISION,
+        inheritedRetired: true,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+  }
+
+  // Generations a fork inherited belong to the cascade that ran them. When that
+  // cascade was deleted before it was ever synced, nothing bills them: its
+  // database is gone and no ledger remembers it. They are billed once, on the
+  // origin's behalf, in a ledger keyed by the origin's database path. A session
+  // that is still present, or that already has a ledger, keeps what it billed.
+  const ownedSessionIds = new Set();
+  for (const filePath of liveFilePaths) {
+    const id = antigravitySessionIdOf(filePath);
+    if (id) ownedSessionIds.add(id);
+  }
+  for (const [filePath, prev] of Object.entries(fileCursors)) {
+    const id = prev && !prev.adopted ? antigravitySessionIdOf(filePath) : null;
+    if (id) ownedSessionIds.add(id);
+  }
+  const originDbPresent = new Map();
+  const adoptInheritedGenerations = (inherited, dbPath, fileSource) => {
+    for (const [identity, { origin, timestamp, info }] of inherited) {
+      if (ownedSessionIds.has(origin)) continue;
+      const originDb = path.join(path.dirname(dbPath), `${origin}.db`);
+      if (!originDbPresent.has(originDb)) originDbPresent.set(originDb, fssync.existsSync(originDb));
+      if (originDbPresent.get(originDb)) continue;
+      const existing = fileCursors[originDb];
+      if (existing && !existing.adopted) continue;
+      if (existing?.adoptedGenerations?.[identity]) continue;
+      const bucketStart = toUtcHalfHourStart(timestamp);
+      const output = info.textOutput > 0 ? info.textOutput + info.reasoningOutput : info.outputTokens;
+      const delta = antigravityReportedTotals(info.uncachedInput, output, info.cachedInput,
+        info.cacheWrite, info.reasoningOutput);
+      if (!bucketStart || !delta) continue;
+      const ledger = existing || {
+        source: fileSource,
+        cursorVersion: ANTIGRAVITY_CURSOR_VERSION,
+        extractorRevision: ANTIGRAVITY_EXTRACTOR_REVISION,
+        adopted: true,
+        adoptedGenerations: {},
+        usageSource: "sqlite",
+        dbExists: false,
+        contributions: {},
+        contributionsComplete: true,
+      };
+      const model = normalizeAntigravityTranscriptModel(info.model) || "antigravity-unknown";
+      const cKey = `${ledger.source}|${model}|${bucketStart}|`;
+      if (!ledger.contributions[cKey]) {
+        // A capped ledger could not be retracted; leave the rest unbilled.
+        if (Object.keys(ledger.contributions).length >= ANTIGRAVITY_MAX_CONTRIBUTIONS) continue;
+        ledger.contributions[cKey] = {
+          source: ledger.source, model, bucketStart, projectKey: null, projectRef: null, totals: initTotals(),
+        };
+      }
+      addTotals(ledger.contributions[cKey].totals, delta);
+      ledger.adoptedGenerations[identity] = 1;
+      ledger.updatedAt = new Date().toISOString();
+      fileCursors[originDb] = ledger;
+      addTotals(getHourlyBucket(hourlyState, ledger.source, model, bucketStart).totals, delta);
+      touchedBuckets.add(bucketKey(ledger.source, model, bucketStart));
+    }
+  };
 
   for (let idx = 0; idx < files.length; idx++) {
     const entry = files[idx];
@@ -24564,6 +24713,9 @@ async function parseAntigravityIncrementalPass(options, rebuildSource = false) {
         (needsFullRebuild || needsReconcile || isLegacy || prev?.contributionsComplete !== false),
       updatedAt: new Date().toISOString(),
     };
+    if (inventoryComplete && dbPath && result.inheritedGenerations) {
+      adoptInheritedGenerations(result.inheritedGenerations, dbPath, fileSource);
+    }
 
     filesProcessed += 1;
     eventsAggregated += result.eventsAggregated;
@@ -24630,7 +24782,13 @@ function extractAntigravityStepInfo(buffer, sessionId, { lineageOnly = false } =
     const origin = get(generation, 4)?.toString();
     const hasOrigin = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(origin);
     if (hasOrigin && origin.toLowerCase() !== sessionId.toLowerCase()) {
-      return { borrowed: true, generationIndex: get(generation, 3) ?? 0 };
+      let timestamp = null;
+      try {
+        const at = findAntigravityProtoFields(get(fields, 1));
+        const atMillis = Number(get(at, 1) || 0) * 1000 + Number(get(at, 2) || 0) / 1e6;
+        if (atMillis > 0) timestamp = new Date(atMillis).toISOString();
+      } catch (_err) { /* lineage does not depend on the creation time */ }
+      return { borrowed: true, generationIndex: get(generation, 3) ?? 0, origin: origin.toLowerCase(), timestamp };
     }
     if (lineageOnly) return hasOrigin ? { borrowed: false, generationIndex: get(generation, 3) ?? 0 } : null;
     const usage = findAntigravityProtoFields(get(fields, 9));
@@ -24704,6 +24862,8 @@ function readAntigravityConversationDb(dbPath) {
     const stepBorrowed = new Map();
     const inheritedSteps = new Set();
     const inheritedGenerationIndexes = new Set();
+    const borrowedSteps = new Map();
+    const inheritedGenerations = new Map();
     const sessionId = path.basename(dbPath, ".db");
     for (const r of queries.length ? read(queries.join(" UNION ALL ") + " ORDER BY kind,idx") : []) {
       if (!r.hex) continue;
@@ -24714,6 +24874,7 @@ function readAntigravityConversationDb(dbPath) {
         if (step?.borrowed) {
           inheritedSteps.add(r.idx);
           inheritedGenerationIndexes.add(step.generationIndex);
+          borrowedSteps.set(r.idx, step);
         }
         if (step) stepBorrowed.set(r.idx, step.borrowed === true);
         if (step && completed) {
@@ -24733,6 +24894,13 @@ function readAntigravityConversationDb(dbPath) {
     for (const [idx, info] of generationsByIndex) {
       const producedBy = info.lastStepIndex == null ? undefined : stepBorrowed.get(info.lastStepIndex + 1);
       if (producedBy ?? inheritedGenerationIndexes.has(idx)) info.inherited = true;
+      // Only a response id names the same generation in every copy of it.
+      if (info.inherited && info.hasUsageMetadata && info.responseId && info.lastStepIndex != null) {
+        const step = borrowedSteps.get(info.lastStepIndex + 1);
+        if (step?.origin && step.timestamp && !inheritedGenerations.has(info.responseId)) {
+          inheritedGenerations.set(info.responseId, { origin: step.origin, timestamp: step.timestamp, info });
+        }
+      }
       if (!(info.hasUsageMetadata || info.contextTokens > 0)) continue;
       // Inherited generations were billed by the cascade that ran them. Keeping
       // them out of this map keeps every billing pass away from them.
@@ -24745,7 +24913,7 @@ function readAntigravityConversationDb(dbPath) {
     for (const info of linkedGenerations) {
       generationsByStep.set(info.lastStepIndex + 1, generations.get(info.generationIdentity) || info);
     }
-    return { generationsByStep, nativeSteps, generations, inheritedSteps };
+    return { generationsByStep, nativeSteps, generations, inheritedSteps, inheritedGenerations };
   } catch (_) {
     return null;
   } finally {
@@ -25140,6 +25308,7 @@ async function parseAntigravityFile({
       maxAtMs: Number.isFinite(maxTranscriptAtMs) ? maxTranscriptAtMs : null,
     } : null,
     ...(supplementedSteps ? { supplementedSteps } : {}),
+    ...(database?.inheritedGenerations?.size ? { inheritedGenerations: database.inheritedGenerations } : {}),
     contributions,
   };
 }

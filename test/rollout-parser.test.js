@@ -13469,6 +13469,7 @@ function buildAntigravityTestProto({
   outputTokens,
   textOutput,
   reasoningOutput,
+  responseId,
 }) {
   const parts = [];
   if (model) parts.push(encodeAntigravityTestLd(19, model));
@@ -13493,6 +13494,7 @@ function buildAntigravityTestProto({
     if (Number.isFinite(cachedInput)) f4Parts.push(encodeAntigravityTestVi(5, cachedInput));
     if (Number.isFinite(textOutput)) f4Parts.push(encodeAntigravityTestVi(10, textOutput));
     if (Number.isFinite(reasoningOutput)) f4Parts.push(encodeAntigravityTestVi(9, reasoningOutput));
+    if (responseId) f4Parts.push(encodeAntigravityTestLd(11, responseId));
     parts.push(encodeAntigravityTestLd(4, Buffer.concat(f4Parts)));
   }
   if (lastStepIndex != null) {
@@ -13704,6 +13706,143 @@ test("Antigravity never bills a fork for the generations it inherited from its p
   assert.equal(cursors.hourly.buckets[key].totals.cached_input_tokens, 130);
   const queued = (await fs.readFile(queuePath, "utf8")).trim().split("\n").map((row) => JSON.parse(row)).at(-1);
   assert.equal(queued.total_tokens, own);
+  assert.equal((await sync()).bucketsQueued, 0);
+});
+
+test("Antigravity bills the calls of a deleted, never-synced origin once across its forks", async (t) => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-orphan-"));
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  const origin = "cccccccc-3333-4333-8333-cccccccccccc";
+  const forks = ["aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa", "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb"];
+  const model = "gemini-3.8-flash";
+  const step = (owner, generationIndex) => Buffer.concat([
+    encodeAntigravityTestLd(1, encodeAntigravityTestVi(1, Date.parse("2026-04-05T13:00:00Z") / 1000)),
+    encodeAntigravityTestLd(20, Buffer.concat([
+      ...(generationIndex ? [encodeAntigravityTestVi(3, generationIndex)] : []),
+      encodeAntigravityTestLd(4, owner),
+    ])),
+  ]).toString("hex");
+  let queuePath;
+  const dbPaths = [];
+  for (const [n, fork] of forks.entries()) {
+    const session = await setupAntigravitySqliteSession(tmp, {
+      convId: fork,
+      protos: [
+        // Both forks copied the same two calls; the second fork copied one more.
+        buildAntigravityTestProto({ model, lastStepIndex: 0, uncachedInput: 1000, cachedInput: 9000, outputTokens: 50, responseId: "origin-1" }),
+        buildAntigravityTestProto({ model, lastStepIndex: 2, uncachedInput: 2000, cachedInput: 18000, outputTokens: 60, responseId: "origin-2" }),
+        ...(n === 1 ? [buildAntigravityTestProto({ model, lastStepIndex: 4, uncachedInput: 300, cachedInput: 700, outputTokens: 9, responseId: "origin-3" })] : []),
+        buildAntigravityTestProto({ model, lastStepIndex: 6, uncachedInput: 30, cachedInput: 70, outputTokens: 5, responseId: `own-${n}` }),
+      ],
+    });
+    queuePath = session.queuePath;
+    dbPaths.push(session.dbPath);
+    sqliteCli.execFileSync("sqlite3", [session.dbPath,
+      `CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);
+      INSERT INTO steps VALUES
+        (1, 15, 5, X'${step(origin, 0)}'), (3, 15, 3, X'${step(origin, 1)}'),
+        ${n === 1 ? `(5, 15, 5, X'${step(origin, 2)}'),` : ""}
+        (7, 15, 5, X'${step(fork, n === 1 ? 3 : 2)}');`,
+    ]);
+  }
+  const key = bucketKey("antigravity", model, "2026-04-05T13:00:00.000Z");
+  const own = 2 * (30 + 70 + 5);
+  const orphaned = 1000 + 9000 + 50 + 2000 + 18000 + 60 + 300 + 700 + 9;
+  const originDb = path.join(path.dirname(dbPaths[0]), `${origin}.db`);
+  const sync = async (cursors) => parseAntigravityIncremental({
+    sessionFiles: (await listAntigravityTranscriptsWithStatus(tmp)).files, cursors, queuePath,
+  });
+
+  const cursors = { files: {} };
+  await sync(cursors);
+  assert.equal(cursors.hourly.buckets[key].totals.total_tokens, own + orphaned);
+  assert.equal(cursors.hourly.buckets[key].totals.conversation_count, 5);
+  assert.equal(cursors.files[originDb].adopted, true);
+  assert.deepEqual(Object.keys(cursors.files[originDb].adoptedGenerations).sort(), ["origin-1", "origin-2", "origin-3"]);
+  assert.equal((await sync(cursors)).bucketsQueued, 0);
+
+  // A fork that changes is reparsed; what it inherited is not adopted twice.
+  sqliteCli.execFileSync("sqlite3", [dbPaths[0], "UPDATE steps SET status = 3 WHERE idx = 7;"]);
+  await sync(cursors);
+  assert.equal(cursors.hourly.buckets[key].totals.total_tokens, own + orphaned);
+  assert.equal(cursors.hourly.buckets[key].totals.conversation_count, 5);
+
+  // An origin whose own ledger survives its deletion already billed these calls.
+  const remembered = { files: { [originDb]: {
+    source: "antigravity", cursorVersion: 2, extractorRevision: ANTIGRAVITY_EXTRACTOR_REVISION,
+    contributions: {}, contributionsComplete: true,
+  } } };
+  await sync(remembered);
+  assert.equal(remembered.hourly.buckets[key].totals.total_tokens, own);
+  assert.equal(remembered.files[originDb].adopted, undefined);
+
+  // An origin that still exists bills its own calls.
+  sqliteCli.execFileSync("sqlite3", [originDb, "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);"]);
+  const present = { files: {} };
+  await sync(present);
+  assert.equal(present.hourly.buckets[key].totals.total_tokens, own);
+});
+
+test("Antigravity retires the inherited history a deleted fork was billed for", async (t) => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-retire-"));
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  const queuePath = path.join(tmp, "queue.jsonl");
+  const model = "gemini-3.8-flash";
+  const gone = (id) => path.join(tmp, "antigravity", "brain", id, ".system_generated", "logs", "transcript.jsonl");
+  const totals = (calls, each) => ({
+    input_tokens: calls * each, cached_input_tokens: calls * each * 9, cache_creation_input_tokens: 0,
+    output_tokens: calls * 10, reasoning_output_tokens: 0, total_tokens: calls * (each * 10 + 10),
+    billable_total_tokens: calls * (each * 10 + 10), total_cost_usd: 0, conversation_count: calls,
+  });
+  const hours = ["2026-04-05T11:00:00.000Z", "2026-04-05T12:00:00.000Z", "2026-04-05T13:00:00.000Z"];
+  const ledger = (calls) => Object.fromEntries(hours.map((bucketStart, n) => [
+    `antigravity|${model}|${bucketStart}|`,
+    { source: "antigravity", model, bucketStart, projectKey: null, projectRef: null, totals: totals(calls[n], 100) },
+  ]));
+  const cursor = (calls, extra) => ({
+    source: "antigravity", cursorVersion: 2, usageSource: "sqlite",
+    contributions: ledger(calls), contributionsComplete: true, ...extra,
+  });
+  // Two hours of copied history, then four calls of which three are the fork's own.
+  const fork = gone("aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa");
+  // Parsed before inherited history was ever billed: nothing to retire.
+  const older = gone("bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb");
+  // Billed by the same revision, but every call was the session's own.
+  const whole = gone("cccccccc-3333-4333-8333-cccccccccccc");
+  const cursors = {
+    files: {
+      [fork]: cursor([6, 4, 4], { extractorRevision: 3, supplementedSteps: [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21] }),
+      [older]: cursor([1, 1, 1], { extractorRevision: 2 }),
+      [whole]: cursor([2, 0, 1], { extractorRevision: 3 }),
+    },
+    hourly: { buckets: {} },
+  };
+  for (const [n, bucketStart] of hours.entries()) {
+    const bucket = { totals: totals(0, 100), queuedKey: "pre-fix" };
+    for (const calls of [[6, 4, 4], [1, 1, 1], [2, 0, 1]]) {
+      for (const [field, value] of Object.entries(totals(calls[n], 100))) bucket.totals[field] += value;
+    }
+    cursors.hourly.buckets[bucketKey("antigravity", model, bucketStart)] = bucket;
+  }
+  const sync = () => parseAntigravityIncremental({ sessionFiles: [], cursors, queuePath });
+  const callsIn = (bucketStart) =>
+    cursors.hourly.buckets[bucketKey("antigravity", model, bucketStart)].totals.conversation_count;
+
+  assert.equal((await sync()).bucketsQueued, 3);
+  assert.deepEqual(hours.map(callsIn), [1 + 2, 1 + 0, 3 + 1 + 1]);
+  const kept = Object.values(cursors.files[fork].contributions);
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0].bucketStart, hours[2]);
+  assert.deepEqual(
+    [kept[0].totals.conversation_count, kept[0].totals.input_tokens, kept[0].totals.total_tokens],
+    [3, 300, 3030],
+  );
+  assert.equal(cursors.files[fork].extractorRevision, ANTIGRAVITY_EXTRACTOR_REVISION);
+  assert.equal(cursors.files[fork].supplementedSteps, undefined);
+  assert.equal(cursors.files[older].extractorRevision, 2);
+  assert.equal(Object.keys(cursors.files[whole].contributions).length, 3);
+  const queued = (await fs.readFile(queuePath, "utf8")).trim().split("\n").map((row) => JSON.parse(row));
+  assert.equal(queued.find((row) => row.hour_start === hours[0]).total_tokens, 3 * 1010);
   assert.equal((await sync()).bucketsQueued, 0);
 });
 

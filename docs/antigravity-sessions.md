@@ -20,8 +20,18 @@ command output is retained in the sidecar or returned by the session API.
   into the child database. A step's metadata names the cascade that produced it
   (field 20.4); a generation whose step names another cascade is inherited and
   is billed only by that origin, never by the copy. Extractor revision 4 retracts
-  inherited generations from sessions that still exist. History inherited from a
-  conversation that was deleted before it was ever synced is not recoverable.
+  inherited generations from sessions that still exist.
+- Extractor revision 5 handles the two cases a reparse cannot reach. An origin
+  cascade deleted before it was ever synced has no database and no ledger, so
+  the generations its forks still carry are billed once on its behalf, deduped
+  by response id, in a ledger keyed by the origin's database path (`adopted`).
+  An origin that still exists or already has a ledger is left alone. A fork
+  that revision 3 billed for its inherited history and that was deleted since
+  cannot be reparsed either; its ledger records how many calls the supplemental
+  pass added, so only its most recent other calls are kept (`inheritedRetired`).
+  Tokens are prorated in the one half-hour bucket where the fork began, and a
+  fork's own calls that the supplemental pass had billed are retired with the
+  inherited ones, so this slightly under-counts rather than over-counts.
 - Both views share the decoder and normalization. Extractor revision 3 repairs
   previously parsed Antigravity contributions on the next local sync; repeated
   sync must not append another correction. It preserves the existing legacy
