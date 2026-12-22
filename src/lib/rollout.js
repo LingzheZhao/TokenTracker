@@ -24862,6 +24862,7 @@ function readAntigravityConversationDb(dbPath) {
     const stepBorrowed = new Map();
     const inheritedSteps = new Set();
     const inheritedGenerationIndexes = new Set();
+    const ownedGenerationIndexes = new Set();
     const borrowedSteps = new Map();
     const inheritedGenerations = new Map();
     const sessionId = path.basename(dbPath, ".db");
@@ -24877,6 +24878,9 @@ function readAntigravityConversationDb(dbPath) {
           borrowedSteps.set(r.idx, step);
         }
         if (step) stepBorrowed.set(r.idx, step.borrowed === true);
+        if (step && step.borrowed !== true && step.generationIndex != null) {
+          ownedGenerationIndexes.add(step.generationIndex);
+        }
         if (step && completed) {
           const generation = generationsByIndex.get(step.generationIndex);
           nativeSteps.set(r.idx, { ...step, model: generation?.model, generationIdentity: generation?.generationIdentity });
@@ -24890,10 +24894,14 @@ function readAntigravityConversationDb(dbPath) {
     }
     // Step rows sort after generation rows, so ownership is settled here. The
     // planner step a generation produced decides it; the step's own generation
-    // reference covers generations that carry no step link.
+    // reference covers generations that carry no step link, and there one of
+    // this session's own steps outranks a copied step: a copied step that omits
+    // its generation index would otherwise claim the session's generation 0.
     for (const [idx, info] of generationsByIndex) {
       const producedBy = info.lastStepIndex == null ? undefined : stepBorrowed.get(info.lastStepIndex + 1);
-      if (producedBy ?? inheritedGenerationIndexes.has(idx)) info.inherited = true;
+      if (producedBy ?? (inheritedGenerationIndexes.has(idx) && !ownedGenerationIndexes.has(idx))) {
+        info.inherited = true;
+      }
       // Only a response id names the same generation in every copy of it.
       if (info.inherited && info.hasUsageMetadata && info.responseId && info.lastStepIndex != null) {
         const step = borrowedSteps.get(info.lastStepIndex + 1);
